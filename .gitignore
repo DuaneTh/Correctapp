@@ -1,0 +1,19 @@
+# Rust
+panopticon-app/src-tauri/target/
+
+# Node
+panopticon-app/node_modules/
+panopticon-app/dist/
+
+# Python
+__pycache__/
+*.pyc
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Build artifacts
+*.exe
+*.msi
+*.nsis

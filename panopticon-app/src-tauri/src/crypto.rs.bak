@@ -1,0 +1,134 @@
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
+
+/// HKDF-Extract + Expand identical to Python prototype.
+/// Salt "panopticon-v4-wm-extract" (kept for compatibility).
+/// IKM = server_secret + ":" + session_id
+/// Info = "watermark-pattern-generation" + 0x01
+pub fn derive_master_key(session_id: &str, server_secret: &str) -> [u8; 32] {
+    let salt = b"panopticon-v4-wm-extract";
+    let ikm = format!("{}:{}", server_secret, session_id);
+
+    // HKDF-Extract: HMAC(salt, ikm) -> PRK
+    let mut mac =
+        HmacSha256::new_from_slice(salt).expect("HMAC accepts any key length");
+    mac.update(ikm.as_bytes());
+    let prk = mac.finalize().into_bytes();
+
+    // HKDF-Expand: HMAC(PRK, info || 0x01) -> OKM
+    let info = b"watermark-pattern-generation";
+    let mut mac2 =
+        HmacSha256::new_from_slice(&prk).expect("HMAC accepts any key length");
+    mac2.update(info);
+    mac2.update(&[0x01]);
+    let okm = mac2.finalize().into_bytes();
+
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&okm);
+    key
+}
+
+/// Generate a packed bit pattern for a given slot using HMAC counter mode.
+///
+/// Algorithm (portable, reproducible in any language):
+///   slot_key = HMAC-SHA256(master_key, slot_index as big-endian u64)
+///   for counter in 0..2025:
+///     block = HMAC-SHA256(slot_key, counter as big-endian u64)
+///     // 256 bits per block
+///   Total: 2025 * 256 = 518_400 bits = 960 * 540
+///
+/// Output: 64_800 bytes (518_400 bits packed, MSB first).
+/// Each bit: 1 = pattern +1, 0 = pattern -1.
+pub fn generate_pattern_packed(master_key: &[u8; 32], slot_index: u64) -> Vec<u8> {
+    const TOTAL_PIXELS: usize = 960 * 540; // 518_400
+    const BITS_PER_BLOCK: usize = 256;
+    const BLOCKS_NEEDED: usize = (TOTAL_PIXELS + BITS_PER_BLOCK - 1) / BITS_PER_BLOCK; // 2025
+    const BYTES_OUT: usize = TOTAL_PIXELS / 8; // 64_800
+
+    // Derive slot_key
+    let mut mac =
+        HmacSha256::new_from_slice(master_key).expect("HMAC accepts any key length");
+    mac.update(&slot_index.to_be_bytes());
+    let slot_key = mac.finalize().into_bytes();
+
+    let mut packed = Vec::with_capacity(BYTES_OUT);
+
+    for counter in 0..BLOCKS_NEEDED as u64 {
+        let mut mac2 =
+            HmacSha256::new_from_slice(&slot_key).expect("HMAC accepts any key length");
+        mac2.update(&counter.to_be_bytes());
+        let block = mac2.finalize().into_bytes(); // 32 bytes = 256 bits
+
+        // Append all 32 bytes of the block (last block may overshoot, we truncate later)
+        packed.extend_from_slice(&block);
+    }
+
+    packed.truncate(BYTES_OUT);
+    packed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_derive_master_key_matches_python() {
+        // Test vector from Python prototype:
+        // SESSION_ID = "exam-info-2026-03-27-amphi-A"
+        // SERVER_SECRET = "kT9#mZqL!7xPvR2w@nBcYs4FgHjKdE8u"
+        // Expected master_key starts with "033720d710335d3c"
+        let key = derive_master_key(
+            "exam-info-2026-03-27-amphi-A",
+            "kT9#mZqL!7xPvR2w@nBcYs4FgHjKdE8u",
+        );
+        let hex_key = hex::encode(key);
+        assert!(
+            hex_key.starts_with("033720d710335d3c"),
+            "Master key mismatch: got {}",
+            hex_key
+        );
+    }
+
+    #[test]
+    fn test_pattern_packed_length() {
+        let key = derive_master_key(
+            "exam-info-2026-03-27-amphi-A",
+            "kT9#mZqL!7xPvR2w@nBcYs4FgHjKdE8u",
+        );
+        let packed = generate_pattern_packed(&key, 0);
+        assert_eq!(packed.len(), 64_800);
+    }
+
+    #[test]
+    fn test_pattern_deterministic() {
+        let key = derive_master_key("test-session", "test-secret");
+        let p1 = generate_pattern_packed(&key, 42);
+        let p2 = generate_pattern_packed(&key, 42);
+        assert_eq!(p1, p2, "Same slot must produce identical pattern");
+    }
+
+    #[test]
+    fn test_different_slots_different_patterns() {
+        let key = derive_master_key("test-session", "test-secret");
+        let p0 = generate_pattern_packed(&key, 0);
+        let p1 = generate_pattern_packed(&key, 1);
+        assert_ne!(p0, p1, "Different slots must produce different patterns");
+    }
+
+    #[test]
+    fn test_pattern_roughly_balanced() {
+        // A good PRNG should produce ~50% ones and ~50% zeros
+        let key = derive_master_key("test-session", "test-secret");
+        let packed = generate_pattern_packed(&key, 0);
+        let ones: u32 = packed.iter().map(|b| b.count_ones()).sum();
+        let total = (packed.len() * 8) as f64;
+        let ratio = ones as f64 / total;
+        assert!(
+            (0.48..=0.52).contains(&ratio),
+            "Bit balance ratio {:.4} is too far from 0.5",
+            ratio
+        );
+    }
+}
