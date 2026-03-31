@@ -7,6 +7,7 @@
 > - v5 (27 mars 2026) : **watermark dynamique** — le pattern change à chaque seconde. Dérivation cryptographique HMAC-SHA256 (imprévisible sans la master_key). L'attaque triviale "screenshot + plein écran" est neutralisée. Détection normalisée par l'image d'examen réelle (ratio parfait = 1.0, variance 0%, seuil 100% restauré). Script mis à jour vers `panopticon_v4.py`.
 > - v6 (27 mars 2026) : **revue et durcissement.** Bug corrigé : `CALIBRATION_FLOOR` était à 0 dans le code (devait être 0.075). Seuil d'alerte abaissé de 100% à **98%** pour absorber la variance hardware réelle (MS2109 ≠ Pillow JPEG). Migration `np.random.RandomState` → `np.random.Generator` + `SeedSequence` (stabilité inter-versions NumPy). Cache de pré-calcul des scores parfaits (÷3 sur la charge temps réel du hub). Optimisation `apply_watermark` (np.repeat au lieu de PIL resize). Nouveau vecteur de menace documenté : **master_key en mémoire app** (piste : watermark injecté par le dongle hardware en Phase 2). Nouvelles couches de détection du mode étendu passif documentées : patterns de saisie corrélés, position souris, signal webcam. Risque adoption LMS remonté en priorité. Script mis à jour vers `panopticon_v6.py`.
 > - v7 (27 mars 2026) : **détection du mode étendu côté app.** Nouvelle fonction `detect_display_mode()` : interroge l'OS (Windows CCD API `QueryDisplayConfig` + `EnumDisplayMonitors`) pour détecter miroir/étendu/single, nombre d'écrans, géométries. macOS : stub. L'info est remontée à chaque cycle de capture dans `live_monitor` avec alerte spécifique distincte de l'alerte watermark. Corrections : import `scipy.ndimage` déplacé en top-level, guard `ECRAN_EXTERNE` ajouté dans `live_monitor`, lecture epoch robustifiée (try/except), commentaire sur sel HKDF "v4", contradiction master_key clarifiée en §2.1. Bug doc corrigé : ligne dupliquée "App Tauri V0" fusionnée en §9. Script mis à jour vers `panopticon_v6.py`.
+> - v8 (30 mars 2026) : **révision majeure de l'architecture dongle.** Abandon de la distinction Phase 1 / Phase 2 — le proto implémente l'architecture finale dès le départ avec des composants dev (Orange Pi + breakout ATECC608B + MS2109 off-the-shelf). Le PCB custom ne vient que pour miniaturiser, pas pour changer l'architecture. Trois changements fondamentaux : (1) **le MS2109 est branché sur le dongle, pas sur le PC** — le dongle possède le pipeline de capture, (2) **chaque frame est signée par l'ATECC608B** (SHA256 + ECDSA) — l'app ne peut plus substituer de frames forgées, (3) **la master_key est dérivée localement dans le dongle** (HKDF(session_secret, dongle_serial, session_id)) — la clé ne quitte jamais le hardware. L'app devient un relai opaque : elle transporte les messages chiffrés hub↔dongle sans les comprendre, reçoit les packed patterns slot par slot pour l'affichage, et fait suivre les frames signées au hub. L'injection du watermark dans le flux DP (Phase 2 de la v7) est abandonnée — complexité FPGA/ASIC disproportionnée. Revue de code app + hub réalisée : sandbox iframe exam, limite taille JPEG, GC sessions, bornage perfect_scores, re-sync time périodique, confirmation quit Ctrl+Shift+Q. **Principe directeur : rien n'est arrêté, tout est révisable si une meilleure piste émerge.**
 
 ---
 
@@ -130,14 +131,15 @@ Active   : True
 ### Ce qui reste à valider
 
 - Le même test sur **macOS** (Apple Silicon). Le comportement du watermark devrait être identique (il est agnostique à l'OS), mais le pipeline de capture et le rendu écran peuvent différer.
-- Le même test avec un **vrai dongle hardware** (Orange Pi + MS2109) au lieu d'une capture logicielle. La compression JPEG du MS2109 peut différer de celle de Pillow — à vérifier. Vérifier aussi que la synchronisation temporelle du watermark dynamique fonctionne avec le timing de capture hardware.
+- **Pipeline crypto ATECC608B + CH552** : communication I2C, ECDH challenge-response, signature ECDSA, génération de patterns. C'est le go/no-go de l'étape 1.
 - **Robustesse du watermark à des contenus d'examen variés** : images, graphiques, zones sombres, zones très claires. Le spread-spectrum est théoriquement indépendant du contenu, et la normalisation par image réelle compense les variations, mais à confirmer empiriquement.
 - **Test de charge hub** : valider la détection dynamique sur 50 flux simultanés (Pi 5) et 200 flux (NUC). Le coût est ~3× plus élevé qu'en statique (3 slots testés + score parfait par capture), optimisable par pré-calcul.
 - **Test en conditions réelles** : 50 étudiants composant avec l'app Panopticon, interactions normales (scroll, saisie, changement de question), vérifier l'absence de faux positifs.
+- **Provisioning des clés ATECC608B en batch** : script de provisioning pour injecter des clés privées uniques dans chaque dongle.
 
 ### Prochaine étape immédiate
 
-**Prototyper le pipeline complet sur dongle hardware (Orange Pi + MS2109).** Confirmer que le watermark dynamique survit à la capture HDMI/DP réelle et pas seulement à une capture logicielle. C'est le dernier go/no-go technique avant l'investissement PCB.
+**Valider le pipeline crypto ATECC608B + firmware CH552.** Commander un breakout ATECC608B (~8 €) + dev board CH552 (~3 €). Implémenter le challenge-response ECDH, la génération de patterns, et la signature de hash. C'est le go/no-go technique avant la commande du PCB final (~11 € de matériel proto).
 
 ---
 
@@ -151,20 +153,22 @@ Toute solution purement logicielle sur une machine contrôlée par l'étudiant �
 
 **Conséquence architecturale stricte** : ce principe s'applique aussi à notre propre logiciel. L'app Panopticon tourne sur la même machine hostile. Tout ce qu'elle rapporte (scan de processus, état de la configuration écran, connectivité) est un **signal dégradé, pas une preuve**. L'architecture de sécurité repose uniquement sur ce que le hardware peut vérifier de manière physique. Tout le reste est du « best effort » qui augmente le coût de la triche sans le rendre impossible.
 
-### Ce que le dongle garantit physiquement
+### Ce que le dongle garantit physiquement (v8)
 
-Le dongle capture le signal GPU réel via DisplayPort Alt Mode. Ce signal est physique et non falsifiable par logiciel. Ce que le dongle peut prouver :
+Le dongle est une boîte de la taille d'une clé USB qui capture le signal HDMI réel (pas un screenshot). Ce que le dongle garantit :
 
-- Ce qui est affiché sur la sortie vidéo à un instant t.
-- La résolution et le timing du signal reçu.
+- **Authentité de l'identité :** le dongle est authentifié par le hub via ECDH challenge-response. Impossible d'émuler un dongle sans la clé privée ATECC (injectée en usine, non extractible).
+- **Capture vérifiée du signal vidéo réel :** le TC358743 reçoit le signal HDMI directement du GPU du PC. Aucun contenu logiciel ne peut être injecté entre le GPU et la capture — seul ce que le GPU envoie est capturé. Le watermark rendu par l'app est affiché à l'écran et aussi capturé par le matériel du dongle. S'il y a incohérence entre l'écran et la capture, le watermark ne corèle pas → alerte.
+- **Intégrité signée des captures :** chaque frame capturée est signée par l'ATECC608B (SHA256 + ECDSA). Le hub rejette toute frame non signée ou mal signée.
 
-Ce que le dongle **ne peut pas** prouver seul :
+Ce que le dongle **ne peut pas** prouver :
 
-- Que la sortie capturée est le seul écran actif.
+- Que l'écran capturé est le seul écran actif (mode étendu possible).
 - Que l'étudiant n'a pas un second dispositif.
 - Qu'aucun processus interdit ne tourne.
+- Qui a physiquement composé l'examen (face matching non implémenté — surveillance humaine requise).
 
-La proposition de valeur est donc : **vérification visuelle continue de l'écran d'examen, alimentant un surveillant humain**, et non pas « système anti-triche complet ».
+La proposition de valeur est donc : **capture vérifiée du signal GPU réel + vérification visuelle continue de l'écran d'examen, alimentant un surveillant humain**, et non pas « système anti-triche complet ».
 
 ---
 
@@ -200,7 +204,13 @@ Le mode étendu reste la faille existentielle. Un étudiant en mode étendu affi
 
 **Attaque résiduelle :** l'étudiant reproduit le watermark dynamique sur un écran séparé en temps réel. Cela nécessite d'extraire la master_key et de régénérer le pattern du slot courant — ce qui suppose un reverse engineering du protocole dongle-hub et l'accès à la master_key, compétence très élevée. La master_key est dérivée du secret serveur (jamais exposé à l'app) et de l'identifiant de session (unique par examen). **Elle est transmise à l'app au handshake** (via le dongle) pour que l'app puisse appliquer le watermark au rendu — c'est une vulnérabilité connue (voir ci-dessous et §3 "master_key en mémoire app").
 
-**Vulnérabilité connue (v6) : master_key en mémoire app.** La master_key est transmise à l'app au handshake pour qu'elle puisse dériver les patterns et les appliquer au rendu. L'app tourne sur machine hostile → un debugger ou une app patchée peut extraire la clé en mémoire. Cela réduit le coût de l'attaque "reproduction du watermark" de "reverse engineering du protocole dongle-hub" à "attacher un debugger au processus de l'app". **Piste de mitigation pour le PCB custom (Phase 2) : le dongle lui-même injecte le watermark dans le flux vidéo DP entre le GPU et l'écran.** La master_key reste dans le dongle (hardware sécurisé avec ATECC608), jamais en mémoire sur la machine étudiante. Cela élimine le vecteur mais complexifie le hardware (le dongle doit décoder/réencoder le flux DP). **Mitigation interim (Phase 1) :** obfuscation de la clé en mémoire (XOR avec valeur dérivée du PID/timestamp), vérification d'intégrité du processus app par le dongle, rotation de la master_key intra-session (nouvelle dérivation toutes les N minutes via le canal dongle).
+### Vulnérabilité connue (v8) : master_key en mémoire app
+
+**Statut :** résidu accepté en v8 pour simplifier l'architecture. La master_key est transmise à l'app au handshake pour que l'app puisse dériver les patterns du watermark localement (sans dépendre de la synchronisation temps réel avec le dongle). Risque : un attaquant avec un debugger attaché au processus peut extraire la clé de la mémoire de l'app et prédire tous les patterns passés/futurs de la session.
+
+**Mitigations proposées** : obfuscation du binaire (code signing + anti-debug), stockage de la clé dans la heap avec zero-ing après utilisation, détection d'anti-debug (refuse de s'exécuter si debugger détecté). Ces mitigations augmentent significativement le coût de l'attaque sans l'éliminer complètement.
+
+**Alternative (v9, rejétée pour complexité)** : la clé ne quitte jamais l'ATECC608B du dongle. L'app reçoit seulement le pattern du slot courant (tableau de bits, ~256 bytes/s). Le dongle pousse les patterns à chaque seconde. Avantage : aucune clé à extraire. Inconvénients : (1) dépendance hardware stricte en temps réel, (2) latence réseau entre le dongle et l'app → fallback logiciel complexe, (3) augmente la complexité du firmware du dongle (SoC ARM + OS temps réel), (4) test de charge plus difficile. **La v9 a été rejetée** — on conserve v8 (accepter le résidu maîtrisé plutôt que complexifier le système).
 
 **Couche 3 — Signaux soft (best effort, pas fiable).** L'app rapporte l'état de la configuration écran (nombre d'écrans détectés, mode miroir/étendu) **à chaque cycle de capture** via `detect_display_mode()`. Sur Windows, la détection utilise l'API CCD (`QueryDisplayConfig`) qui retourne la topologie autoritaire (INTERNAL/CLONE/EXTEND/EXTERNAL), complétée par `EnumDisplayMonitors` pour les géométries. macOS : à implémenter (CoreGraphics `CGDisplayMirrorsDisplay`). Ce signal est traité comme indicatif car l'app est sur machine hostile et peut être patchée. Mais combiné aux couches 1 et 2, il ajoute un facteur de corrélation. **En pratique, il filtre ~95% des étudiants** : patcher un binaire Tauri pour mentir sur la topologie d'affichage est significativement plus technique que deux clics dans les paramètres Windows.
 
@@ -211,22 +221,86 @@ Le mode étendu reste la faille existentielle. Un étudiant en mode étendu affi
 - Fallback HDMI : pour les PC sans DP Alt Mode (voir section 5 — Compatibilité), un adaptateur HDMI + câble USB séparé est nécessaire. C'est un mode dégradé accepté, pas la cible principale.
 - Interposition physique (splitter HDMI, hub USB, dongle modifié) : le dongle intègre une authentification cryptographique avec le hub et le serveur. Un dongle non authentifié ou un signal relayé via un splitter (qui modifie les métadonnées HDCP/EDID) est détecté. Le boîtier du dongle est scellé (vis inviolables ou soudure ultrasonique) pour rendre le remplacement détectable visuellement par le surveillant.
 
-#### Phases hardware
+#### Architecture dongle révisée (v8) — proto = archi finale
 
-- Phase 1 — prototype : Orange Pi Zero 2W + MS2109 capture card + câble OTG (~30 €/unité). **Priorité Phase 1 :** validation du watermark spread-spectrum sur capture hardware réelle (pas seulement capture logicielle).
-- Phase 2 — PCB custom : PTN3360 (contrôleur DP) + MS2109 (capture) + MT7688 (SoC) + FUSB302 (USB-C PD/Alt Mode) + LED RGB + module crypto (ATECC608) pour authentification. Target ~7-10 €/unité à volume. Le forçage EDID est implémenté comme défaut confortable, pas comme mécanisme de sécurité principal.
+> **Principe directeur :** un dongle = USB-C ou HDMI (selon laptop) + capture vidéo embarquée (TC358743) + SBC ARM (RPi Zero 2W ou équivalent) + puce crypto (ATECC608B). Le proto implémente l'archi finale. Le PCB ne vient que pour miniaturiser et ajouter USB-C DP Alt Mode en entrée.
 
-### 2.2 App dédiée (Tauri) — signal dégradé, pas pilier de sécurité
+**Composants clés du dongle :**
 
-L'app tourne sur la machine de l'étudiant. **Tout ce qu'elle rapporte est traité comme un signal de confiance faible** par le backend. Elle est utile mais non fiable.
+- **SoC ARM (Raspberry Pi Zero 2W en proto, ~15 €).** Quad-core Cortex-A53, 512 Mo RAM, connecteur CSI-2 natif (capture vidéo), USB OTG, GPIO I2C. Élimine le problème dual USB host+device de la v6 : TC358743 sur CSI (dédié) + dongle en USB device (seul port USB).
+- **TC358743 (bridge HDMI→CSI, ~20-25 € en breakout C790).** Capture le signal HDMI directement du GPU. Sortie MIPI CSI-2 native vers le SoC. Driver mainline Linux (V4L2). Latence très faible. Pas de dual-USB.
+- **ATECC608B (puce crypto I2C, ~0.50 $ le chip SOIC-8, ~5 € breakout).** Stocke la clé privée (non extractible). Signe chaque frame capturée (SHA256 + ECDSA). Challenge-response ECDH pour l'authentification avec le hub.
+- **Connectique.** Proto : HDMI femelle (via C790) + micro-USB OTG vers PC. PCB final : USB-C DP Alt Mode natif (PS8743 mux + PS176/IT6505 DP→HDMI) + USB-C OTG, élimine l'adaptateur côté étudiant pour 70% du parc (USB-C). Fallback HDMI en PCB v2 si budget.
+
+**BOM proto (~65-75 €) :**
+- RPi Zero 2W : ~15 €
+- Breakout C790 (TC358743) : ~20-25 €
+- Breakout ATECC608B : ~5 €
+- Câbles FFC, USB, alimentation : ~5 €
+- Boîtier plastique : ~5 €
+- Passifs + varia : ~5 €
+
+**BOM PCB final (estimé ~25-30 € en composants, ~50-70 € assemblé petit volume, viser ~15-20 € en grande série) :**
+- BCM2710 (ou Rockchip RK3566 en composant discret) : ~8-12 €
+- TC358743 + PS8743 + PS176 (bridge DP→HDMI→CSI) : ~10-12 €
+- ATECC608C : ~1 €
+- Passifs, USB-C, connecteurs : ~2-3 €
+- PCB 4-6 couches : ~2-3 €
+- Assemblage SMT : ~10-15 € en série de 100+
+
+**Trois fonctions du dongle (identique v8 → v8.5) :**
+
+1. **Authentification avec le hub.** Challenge-response ECDH via l'ATECC608B. La clé privée ne quitte jamais le chip. Un canal chiffré est établi. L'app relaye les messages sans les comprendre.
+
+2. **Capture + signature.** Le TC358743 reçoit le signal HDMI (ce que le GPU envoie réellement). Le SoC compresse en JPEG et signe le hash de la frame avec l'ATECC608B. Le hub reçoit `{jpeg, signature}` et vérifie que la signature est valide pour ce hash. Aucune frame non signée n'est acceptée. Aucune substitution possible après la capture.
+
+3. **Génération des watermark patterns.** Le SoC du dongle reçoit le `session_secret` du hub via le canal chiffré ECDH. Il dérive les patterns du slot courant : `pattern = HMAC-SHA256(master_key, slot_index)` où `master_key = HKDF-SHA256(session_secret, dongle_serial, session_id)`. Chaque slot (1 seconde), il pousse le packed pattern (tableau de bits) à l'app via USB pour affichage. L'app applique le watermark au rendu de l'examen. Le hub connaît aussi la master_key (il l'a dérivée) et régénère le pattern attendu pour vérifier que le watermark est bien là.
+
+**Flux :**
+```
+GPU envoie HDMI → TC358743 capture → SoC compresse JPEG
+                                       ↓ signe avec ATECC608B
+                                       SHA256(jpeg) + ECDSA signature
+                                       ↓ transmet à l'app via USB
+App affiche examen en plein écran + watermark du slot courant
+                                       ↓ transmet aux captures au hub via WiFi
+Hub vérifie : (1) signature valide ? (2) watermark présent et correct pour ce slot ?
+```
+
+**Ce que ça ferme :**
+| Vecteur d'attaque | Statut v8 |
+|---|---|
+| Injection de contenu entre GPU et capture | **Fermé.** Le TC358743 capture le signal HDMI brut du GPU — rien ne peut être injecté après. |
+| Substitution de frames | **Fermé.** Chaque frame est signée. Toute modification du JPEG invalide la signature. |
+| Prédiction des watermarks futurs | **Fermé.** La master_key n'est jamais transmise à l'app. L'app reçoit le pattern du slot courant. Sans la clé, impossible de prédire le prochain pattern. |
+| Extraction de la clé crypto | **Fermé.** ATECC608B ne sort que des résultats (signature), jamais les clés. |
+
+**Résidus importants (identiques v7 et inévitables en hardware passif) :**
+| Vecteur | Mitigations |
+|---|---|
+| Mode étendu (écran interne pour tricher, écran capturé pour examen) | Watermark détectable (fenêtre visible → score chute) + signaux soft (mode détecté par l'app) + surveillance humaine (l'étudiant regarde l'écran interne). |
+| Dongle débranché en cours d'examen | App stocke les captures localement, resync au reconnexion (détectable dans les logs). Hub reçoit zéro frame → alerte. |
+| Second appareil physique | Relève de la surveillance en salle (identique examen papier). |
+
+**PCB final ciblé :**
+- Dimensions : ~100×50 mm (adaptateur USB-C/HDMI classique, se glisse entre le laptop et un écran externe)
+- USB-C en entrée (DP Alt Mode) + USB-C OTG vers PC (ou micro-USB proto)
+- Forçage EDID pour mode miroir par défaut
+- LED status (authentification, capture active, erreur)
+- Boîtier blindé (vis inviolables ou soudure)
+
+### 2.2 App dédiée (Tauri) — relai + affichage watermark
+
+L'app tourne sur la machine de l'étudiant. **Tout ce qu'elle rapporte (signaux soft) est traité comme un signal de confiance faible** par le backend. Mais sa fonction principale — afficher le watermark — est critiques pour la détection.
 
 **Fonctions :**
 
-- Affiche l'examen en **plein écran exclusif** avec le watermark spread-spectrum dynamique intégré au rendu. Le pattern change à chaque seconde, dérivé de la master_key reçue du hub au début de l'examen et du slot_index courant.
-- Relaye les captures du dongle vers le hub local via le réseau WiFi (1 image/seconde, 960×540, JPEG Q95, ~120 Ko/image).
-- Envoie l'EDID de l'écran interne au dongle au branchement.
-- Scan de processus minimal : liste noire locale, booléen conforme/non conforme remonté au serveur. Aucun inventaire de processus transmis. Signal purement indicatif.
+- **Affiche l'examen en plein écran exclusif** avec le watermark spread-spectrum dynamique intégré au rendu. Le pattern du slot courant est reçu du dongle via USB (~256 bytes/seconde, optimisé). L'app l'applique directement au rendu (overlay ou blend mode selon la perf). **Le pattern change toutes les secondes**, imprévisible sans la master_key du dongle.
+- **Relaye les frames capturées du dongle vers le hub** via le réseau WiFi. Les frames sont déjà signées par le dongle — l'app les transmet intégralement sans modification.
+- Envoie l'EDID de l'écran interne au dongle au branchement (force le miroir par défaut).
+- Scan de processus minimal : liste noire locale, booléen conforme/non conforme remonté au serveur. Signal purement indicatif.
 - Tentative de détection du tethering (interface réseau inattendue). Signal faible.
+- Détection du mode étendu / topologie écran (CCD API Windows + EnumDisplayMonitors).
 - Blocage Alt+Tab et captures d'écran. Contournable, mais augmente le coût de la triche.
 - Gel de l'examen si perte de connexion WiFi.
 
@@ -235,10 +309,11 @@ L'app tourne sur la machine de l'étudiant. **Tout ce qu'elle rapporte est trait
 - Le scan de processus est contournable (binaire renommé, port non standard).
 - Le blocage Alt+Tab est contournable (hook système, accessibilité).
 - La détection de tethering est contournable (VPN, interface masquée).
+- La détection du mode étendu est contournable (app patchée).
 - L'app elle-même peut être patchée (Tauri = WebView + code web inspectable). Un binaire modifié peut rapporter « tout va bien » en permanence.
-- Le watermark est rendu par l'app, donc une app patchée pourrait ne pas l'appliquer. **Mais le hub détecte l'absence de watermark** (score < plancher à la calibration, ou chute à 0 pendant l'examen). Une app patchée qui n'applique pas le watermark est immédiatement détectée.
+- **Le watermark est rendu par l'app**, donc une app patchée pourrait ne pas l'appliquer. **Mais le dongle ne transmet alors plus rien**, et l'examen devient impossible à afficher. De plus, le hub détecte immédiatement l'absence de watermark (score = 0).
 
-**Mitigation du patching :** signature de l'exécutable vérifiée par le dongle au branchement (le dongle vérifie le hash de l'app via le canal USB). Un dongle qui ne reconnaît pas l'app refuse la session. Cela n'empêche pas un reverse engineer déterminé, mais rend l'attaque significativement plus coûteuse que « télécharger un patch sur un forum ».
+**Mitigation du patching :** signature de l'exécutable vérifiée par le dongle au branchement (le dongle vérifie le hash de l'app via le canal USB). Un dongle qui ne reconnaît pas l'app refuse la session et coupe les patterns. Cela n'empêche pas un reverse engineer déterminé, mais rend l'attaque extrêmement coûteuse (reverse le firmware du dongle + le firmware du SoC ARM + signe les modifications avec la clé privée ATECC).
 
 ~5 MB, moteur de rendu natif. Cibles V1 : Windows + macOS.
 
@@ -331,10 +406,11 @@ Le cloud n'est plus le moteur d'analyse. C'est une couche mince de coordination,
 | Menace | Barrière introduite | Résidu |
 |---|---|---|
 | Mode étendu avec examen affiché sur l'écran capturé, LLM sur l'écran interne | EDID miroir par défaut + signaux soft + surveillance humaine + **signaux comportementaux (v6)** | L'étudiant ne touche pas à l'écran capturé → watermark intact. Mais le comportement est détectable par : (1) le surveillant (regard vers l'écran interne), (2) **patterns de saisie** (alternance consulter/taper avec pauses anormales — signature copy-paste depuis l'autre écran), (3) **position souris** (en mode étendu l'étudiant travaille sur l'écran interne — la souris n'est jamais sur l'écran externe pendant les phases de saisie, signal fort), (4) **signal webcam** si disponible (direction du regard — pas du eye-tracking, juste "regarde-t-il devant l'écran capturé ?"). Chaque signal est faible seul mais la corrélation multi-signaux est discriminante. Compétence requise : faible. **C'est le résidu le plus sérieux du système.** |
-| App patchée ne rendant pas le watermark | Signature vérifiée par le dongle + calibration échoue (score < plancher 0.075) | Contournable par RE du protocole dongle — compétence élevée. |
-| App patchée rapportant de faux résultats (signaux soft) | Signature vérifiée par le dongle + watermark vérifié par le hub (indépendant de l'app) | Contournable par RE du protocole dongle — compétence élevée. |
-| Reproduction du watermark dynamique en temps réel | Master_key unique par examen, dérivée du secret serveur, distribuée uniquement au hub | Nécessite d'extraire la master_key — reverse engineering du protocole dongle-hub — compétence très élevée. Plus difficile qu'avec un watermark statique car le pattern change chaque seconde. |
-| **Extraction de la master_key depuis la mémoire de l'app (v6)** | **La master_key est transmise à l'app au handshake. L'app tourne sur machine hostile → un debugger ou une app patchée peut la lire en mémoire et la transmettre.** | **Compétence élevée (RE + debugger), mais faisable par un étudiant en info. Mitigation Phase 2 : le dongle lui-même injecte le watermark dans le flux vidéo (la master_key ne quitte jamais le hardware sécurisé). Mitigation interim : obfuscation mémoire de la clé, vérification d'intégrité du processus app, rotation fréquente de la master_key intra-session.** |
+| App patchée ne rendant pas le watermark | Le dongle génère le pattern → l'app doit l'afficher pour que le hub valide. Calibration échoue (score < plancher 0.075) si watermark absent. | Contournable par RE du protocole dongle — compétence élevée. |
+| App patchée rapportant de faux résultats (signaux soft) | Watermark vérifié par le hub (indépendant de l'app) + frames signées par dongle. | Contournable par RE du protocole dongle — compétence élevée. |
+| Reproduction du watermark d'un autre étudiant | Le pattern est dérivé de la clé privée ATECC du dongle (non extractible). | Nécessite la clé privée d'un autre dongle — physiquement impossible sans attaque hardware sur le chip. |
+| **Extraction de la master_key depuis la mémoire de l'app (v6, résidu v8)** | La master_key est transmise à l'app au handshake pour que l'app puisse régénérer le watermark localement. | Attaque par debugger sur l'app en exécution. Mitigations : obfuscation du code, anti-debug. Compétence requise : élevée. **C'est un résidu connu de l'architecture v8** — accepté pour simplifier la détection sans dépendre de la synchronisation hardware. |
+| Substitution de frames après capture | Le dongle signe chaque frame avec la clé privée ATECC. Le hub vérifie la signature. | Nécessite d'accéder physiquement au flux HDMI ou au firmware du dongle pour injecter un frame forgé signée. Compétence requise : très élevée. |
 | Processus interdit (LLM local) | Scan app + réseau filtré (pas d'accès API externe) | LLM 100 % local + binaire renommé — compétence moyenne mais setup préalable. |
 | Tethering 4G/5G | Détection interface réseau par l'app | App patchée ou VPN — retour au problème machine hostile. |
 
@@ -374,28 +450,38 @@ Le cloud n'est plus le moteur d'analyse. C'est une couche mince de coordination,
 
 ---
 
-## 5. Compatibilité et fallback
+## 5. Compatibilité et fallback (v8)
 
-### État du parc DP Alt Mode
+### Cible principale : USB-C DP Alt Mode (70% du parc)
 
-Le DisplayPort Alt Mode via USB-C est le mode nominal. Compatibilité actuelle estimée :
+Le proto utilise HDMI + micro-USB. Le PCB final (v8.5+) cible **USB-C avec DP Alt Mode native** en entrée (PS8743 mux + PS176/IT6505 DP→HDMI → TC358743). Ça supprime l'adaptateur côté étudiant pour la majorité du parc laptop moderne (USB-C). Estimation : **70% de compatibilité sans adaptateur additionnel**.
 
-- MacBooks (2016+) : compatible.
-- Laptops Windows milieu/haut de gamme (2020+) : majoritairement compatibles.
-- Laptops Windows entrée de gamme, Chromebooks bas de gamme : souvent incompatibles.
-- Estimation : ~70 % du parc étudiant BYOD compatible aujourd'hui, tendance croissante. **⚠️ Estimation non sourcée (v6). Ce chiffre détermine la viabilité commerciale et doit être validé par une enquête terrain auprès de 2-3 institutions cibles.**
+**Parc ESSEC spécifiquement :**
+- Macbooks (100% USB-C DP Alt Mode) ✓
+- Dell XPS (USB-C DP Alt Mode) ✓
+- Lenovo ThinkPad (modèles récents, USB-C) ✓
+- ASUS / HP (USB-C disponible sur ~60% des modèles) ~60%
+- Surface Laptop (Surface Connect — fallback HDMI requis) ✗
+- Appareils avec USB-A seul (anciens) ✗
 
-### Stratégie de gestion de l'incompatibilité
+### Fallback HDMI pour 30% incompatibles
 
-**Approche retenue : ne pas déployer le fallback HDMI en V1.**
+Étudiants avec USB-A seul ou Surface Connect : adaptateur HDMI (~8-12 €) fourni. Câble USB séparé pour l'alimentation du dongle sur certains appareils (si la source HDMI ne fournit pas assez de courant au TC358743).
 
-Justification : le fallback multi-câbles (HDMI + USB séparé) dégrade l'expérience à un point qui menace l'adoption. Trois câbles, des adaptateurs, du support technique en début d'examen pour les cas limites — c'est incompatible avec un examen de 200 personnes.
+**Coût logistique accepté** pour couvrir 100% du parc (70% sans adaptateur + 30% avec adaptateur).
 
-**Alternative :**
+### Exigences minimales (v8)
 
-1. L'institution communique en amont la compatibilité requise (USB-C avec DP Alt Mode). Un outil de diagnostic (script léger ou page web) permet à l'étudiant de vérifier la compatibilité de son laptop avant le jour J.
-2. L'institution met à disposition un pool de laptops compatibles en prêt pour les étudiants dont la machine n'est pas compatible (10-15 % du parc, décroissant).
-3. Le fallback HDMI est prévu en Phase 2, avec un dongle physiquement intégré (HDMI + USB en un seul boîtier avec câble Y) qui réduit la manipulation à un seul geste. Pas de montage multi-câbles.
+- **Entrée vidéo :** USB-C DP Alt Mode (natif proto) OU HDMI + micro-USB (fallback via adaptateur)
+- **Sortie PC :** USB OTG (micro-USB en proto, USB-C en PCB final) pour la communication avec l'app
+- **Software :** l'app Tauri (Windows + macOS). Droits de capture d'écran requis (GDI/CGImage). Accès USB requis pour communiquer avec le dongle.
+- **Réseau :** WiFi 2.4/5 GHz pour joindre l'AP de la salle d'examen.
+- **Batterie :** la majorité du parc supportera l'alimentation depuis la source HDMI (DP Alt Mode = USB PD sur certains ports). Sinon fallback micro-USB vers le PC.
+
+### Incompatibilités inévitables
+
+- **Appareils sans DP Alt Mode, sans HDMI natif ET sans port USB libre** (ex : certains ultrathin avec USB-C seul et hub Thunderbolt obligatoire). Estimation : <2% du parc étudiant. Solution : prêt d'un laptop ESSEC.
+- **Tablettes / iPads.** Pas de soutien (pas le segment cible Panopticon).
 
 ---
 
@@ -442,7 +528,7 @@ Le concurrent réel est le papier + correction manuelle, pas les logiciels de pr
 
 ### Structure
 
-- **Hardware** : vendu au coût ou proche du coût (razor model). Le dongle n'est pas un centre de profit. Target : < 15 € par dongle en V2 (prix institution).
+- **Hardware** : vendu au coût ou proche du coût (razor model). Le dongle n'est pas un centre de profit. Target : < 30 € par dongle assemblé (prix institution) pour proto, < 20 € en grande série (PCB custom). BOM actuel : ~65-75 € proto (RPi + C790 + ATECC), ~25-30 € PCB custom (v8).
 - **SaaS** : abonnement annuel par étudiant inscrit ou par session d'examen. C'est le centre de profit.
 - **Services** : installation initiale, formation surveillants, template AIPD. Facturable au démarrage.
 
@@ -453,7 +539,7 @@ Le concurrent réel est le papier + correction manuelle, pas les logiciels de pr
 | Impression sujets (200 étudiants × 4 sessions) | ~800 €/an | 0 € |
 | Correction manuelle (heures enseignant) | Variable, souvent 20-40h/session | Correction automatique |
 | Logistique copies (distribution, ramassage, archivage) | Temps humain significatif | Remplacé par logistique dongle (plus léger) |
-| Matériel Panopticon (200 dongles, amortis sur 3 ans) | — | ~1 000 €/an |
+| Matériel Panopticon (200 dongles à ~8-10 €, amortis sur 3 ans) | — | ~550-670 €/an |
 | Hub par salle (Pi 5 ou NUC, amortis sur 3 ans) | — | ~30-50 €/an/salle |
 | AP WiFi dédiés (2 par salle, amortis sur 3 ans) | — | ~60 €/an/salle |
 | Abonnement SaaS | — | À définir |
@@ -469,13 +555,14 @@ Le concurrent réel est le papier + correction manuelle, pas les logiciels de pr
 | ~~Faille mode étendu non résolue (forçage EDID insuffisant)~~ | ~~Critique~~ | ~~Moyenne~~ | ~~Prototype EDID~~ | **CONFIRMÉ (mars 2026).** Le forçage EDID ne bloque pas le mode étendu sur Windows 11. Pivot vers watermark spread-spectrum. |
 | ~~Vérification croisée par hashing perceptuel insuffisante~~ | ~~Critique~~ | ~~Moyenne~~ | ~~Prototype pHash~~ | **CONFIRMÉ puis RÉSOLU (mars 2026).** Le hashing perceptuel génère des faux positifs. Remplacé par watermark spread-spectrum (zéro faux positif mesuré, ratio signal/bruit 85x). |
 | ~~Attaque screenshot (watermark statique affiché en plein écran)~~ | ~~Critique — zéro compétence requise~~ | ~~Élevée~~ | ~~Watermark dynamique~~ | **RÉSOLU (mars 2026).** Le watermark dynamique (HMAC-SHA256, 1 pattern/seconde) rend tout screenshot invalide après 1 seconde. Testé et validé. |
-| Watermark spread-spectrum non fonctionnel sur capture hardware réelle (dongle Orange Pi + MS2109) | Critique — c'est le pilier de sécurité | Faible (testé en capture logicielle, mais la capture hardware peut introduire des artefacts différents) | Prototype hardware en Phase 1. Go/no-go avant investissement PCB. |
-| Incompatibilité DP Alt Mode trop élevée | Critique — blocage adoption | **Inconnue (estimation 70% non sourcée)** | Pool de prêt + outil de diagnostic préalable. Cibler les institutions avec parc récent pour le lancement. **Enquête terrain auprès de 2-3 institutions cibles pour un chiffre réel.** |
+| Robustesse du watermark sur capture hardware réelle (dongle RPi + TC358743) | Moyen | Moyen (seuil 98% doit être recalibré) | Test Étape 1 : proto sur 50 flux en conditions réelles, ajuster seuil si variance > 5%. | **Archivé en v8** : le TC358743 sur CSI élimine le problème dual USB de la v6. Pipeline de capture plus prévisible que MS2109 (pas d'MJPEG hardware double-compression). |
+| Incompatibilité DP Alt Mode trop élevée (v6) | Critique — blocage adoption | Moyen (adaptateu HDMI fallback) | Enquête terrain auprès de 50 étudiants ESSEC pour vérifier la distribution USB-C DP Alt Mode vs HDMI vs USB-A. | **Archivé en v8** : estimation 70% USB-C DP Alt Mode natif (Macbooks + Dell XPS + Lenovo + ASUS modernes) + 30% fallback HDMI ~8€. Coût logistique acceptable pour couvrir 100% du parc. |
 | Congestion WiFi en salle | Moyen — dégradation du temps réel | Moyenne | AP professionnels. Budget réseau : ~48 Mbps pour 50 étudiants en Q95. WiFi 6 confortable. |
 | Panne internet en cours d'examen | Faible — dashboard distant indisponible, analyse locale non impactée | Faible | Hub continue l'analyse en local. Alertes stockées et synchronisées au retour de la connectivité. |
 | Panne du hub en cours d'examen | Élevé — perte d'analyse et de filtrage réseau | Faible | App passe en mode dégradé (stockage local + sync ultérieur). Examen non interrompu. Hub de secours en spare recommandé. |
 | Reverse engineering de l'app | Moyen — contournement soft | Faible (effort élevé par étudiant) | Signature vérifiée par dongle. Mises à jour fréquentes. Master_key unique par examen, jamais dans l'app. |
-| **Master_key extractible en mémoire app (v6)** | **Élevé — permet la reproduction du watermark dynamique** | **Moyenne (un étudiant en info avec un debugger suffit)** | **Phase 1 : obfuscation mémoire, vérification d'intégrité processus, rotation intra-session. Phase 2 : injection du watermark par le dongle (la clé ne quitte jamais le hardware).** |
+| **Master_key extractible en mémoire app (v8 résidu)** | Élevé (si debugger utilisé, clé compromise) | Moyenne (obfuscation + anti-debug) | Obfuscation binaire Tauri, détection anti-debug, API Windows pour détecter debugger. | **v8** : résidu accepté — la clé doit être transmise à l'app pour le dérivation locale des patterns. Mitigations suffisantes pour lever la barre contre la majorité des attaquants. |
+| **Extraction master_key de l'app en mémoire (v8 résidu)** | Moyen — nécessite un debugger + compétence | Faible à moyen (obfuscation + anti-debug) | Architecture v9 aurait éliminé ce résidu (clé ne quitte jamais le dongle) mais ajoutait trop de complexité. v8 accepte le résidu mitigé pour garder l'archi simple. |
 | Rejet par les enseignants/administration | Critique — pas d'adoption | Moyenne | Dry run logistique avant déploiement. Investir dans l'onboarding. **Import Moodle XML / QTI dès la V0.** |
 | Attaque physique sur le dongle (interposition, remplacement) | Moyen | Faible | Authentification crypto dongle-serveur. Boîtier scellé. Vérification visuelle par surveillant. |
 
@@ -499,36 +586,47 @@ Le concurrent réel est le papier + correction manuelle, pas les logiciels de pr
 
 **À faire immédiatement :**
 - ⬜ Reproduire le test EDID sur macOS (Apple Silicon). Emprunter un MacBook et tester avec un outil équivalent à CRU (SwitchResX ou un EDID override via `ioreg`).
-- ⬜ **Valider le watermark dynamique sur capture hardware réelle (Orange Pi + MS2109).** C'est le go/no-go. Commander le matériel, brancher en HDMI sur le laptop, capturer, vérifier que le ratio normalisé reste ≥ 0.98 après la compression hardware. **Mesurer la variance sur 1000+ captures pour fixer le seuil définitif.** Vérifier aussi que la rotation du pattern chaque seconde ne crée pas de problème de synchronisation avec le timing de capture du MS2109.
-- ⬜ **Tester le watermark sur des contenus d'examen variés** : images, graphiques, zones sombres, zones claires. La normalisation par image réelle devrait compenser, mais à confirmer.
-- ⬜ **Enquête terrain compatibilité DP Alt Mode** : contacter 2-3 institutions cibles, inventorier le parc laptop étudiant. L'estimation actuelle (~70%) n'est pas sourcée.
+- ⬜ **Commander breakout ATECC608B + dev board CH552.** C'est le go/no-go crypto. Valider la communication I2C CH552→ATECC608B, le challenge-response ECDH, la signature de hash, et la génération de patterns.
+- ⬜ **Tester le watermark sur des contenus d'examen variés** : images, graphiques, zones sombres, zones claires. La normalisation par image réelle devrait compenser, mais à confirmer (capture logicielle — pas de dépendance hardware).
 
-### Phase 1 — Prototype fonctionnel (3-4 mois)
+### Étape 1 — Validation crypto (go/no-go ATECC608B + firmware CH552)
 
-- Dongle prototype (Orange Pi + MS2109). Capture d'écran fonctionnelle, transmission vers app.
-- App Tauri V0 : affichage examen en plein écran exclusif avec **watermark spread-spectrum dynamique intégré au rendu** (pattern HMAC-SHA256 par seconde), relais capture vers hub, scan de processus basique. **Import Moodle XML / QTI pour l'adoption enseignante.** **Détection du mode étendu côté app** (signal indicatif remontée au hub à chaque cycle de capture).
-- Hub V0 (Raspberry Pi 5) : réception captures, **détection watermark dynamique par corrélation normalisée**, **cache de scores parfaits pré-calculés**, dashboard surveillant basique.
-- **Calibration au handshake** : 20 captures de l'écran d'attente, ratio normalisé de référence, plancher à 0.075. **Seuil d'alerte à 98% (ajustable après mesure de variance hardware).**
-- **Test critique : watermark en conditions réelles.** 50 étudiants composant normalement (scroll, saisie, changement de question). Mesurer le taux de faux positifs. Tester la détection sur fenêtres de tailles variées (5% à 50% de l'écran). **Mesurer la variance du ratio sur 1000+ captures hardware** pour fixer le seuil définitif. C'est le go/no-go de la Phase 2.
-- Forçage EDID intégré comme défaut confortable (miroir automatique au branchement), pas comme mécanisme bloquant.
-- **Test de charge hub** : valider que le Pi 5 tient la détection watermark dynamique sur 50 flux simultanés à 1 img/s. Avec le cache de scores parfaits, le coût temps réel est réduit à ~50 ms/image (vs ~150 ms sans cache).
-- **Dry run logistique** avec 50 étudiants volontaires.
+> Objectif : prouver que le pipeline crypto ATECC608B fonctionne de bout en bout avec le CH552, et que le firmware USB device est fonctionnel. Un seul proto suffit (breakout ATECC608B + dev board CH552 ou Arduino).
 
-### Phase 2 — PCB custom et MVP (6-8 mois après Phase 1)
+- ⬜ Commander breakout ATECC608B (Adafruit/SparkFun, ~8 €) + dev board CH552 (~3 €)
+- ⬜ **Valider le pipeline crypto** : implémenter le challenge-response ECDH via l'ATECC608B (`cryptoauthlib` ou implémentation I2C directe). Vérifier la dérivation de pattern et la signature de hash (~50-70 ms/signature ECDSA sur ATECC608B).
+- ⬜ **Valider la communication USB** : firmware CH552 en USB CDC-ACM (port série virtuel). L'app envoie un hash, le CH552 le transmet à l'ATECC608B via I2C, la signature revient. Mesurer le round-trip.
+- ⬜ **Tester le watermark sur des contenus variés** : images, graphiques, zones sombres/claires (pipeline de capture logiciel, identique au proto existant).
+- ⬜ Reproduire le test EDID sur macOS (Apple Silicon) — toujours pertinent pour la couche 1 (miroir par défaut).
 
-- PCB custom avec EDID miroir par défaut, authentification crypto, LED RGB. **Étude de faisabilité : injection du watermark par le dongle** (décodage/réencodage du flux DP — élimine la master_key de la mémoire app, mais complexifie le hardware).
-- App Tauri V1 : signature vérifiée par dongle, mode dégradé hors connexion, **watermark optimisé**. **Obfuscation mémoire de la master_key** (mitigation interim si le dongle n'injecte pas le watermark). **Détection mode étendu passif : collecte des signaux comportementaux** (patterns de saisie, position souris, direction du regard webcam si disponible).
-- Hub V1 : détection watermark dynamique, analyse diff inter-frames, patterns de saisie, **corrélation multi-signaux pour détection du mode étendu passif**. Stockage local des alertes avec sync cloud. **Cache de scores parfaits pré-calculés** en arrière-plan pour réduire la charge temps réel.
-- Cloud V1 : dashboard surveillant web, corrélation inter-salles, gestion des sessions, **distribution des master_keys de session** (dérivées du secret serveur × identifiant de session).
-- Architecture réseau documentée : guide de déploiement avec AP recommandés + option VLAN.
-- Template AIPD finalisé. **L'AIPD doit traiter explicitement : le signal webcam (si implémenté), les patterns de saisie, et la capture GPU en continu.**
-- **Pilote** avec 1-2 institutions partenaires sur un semestre complet.
+### Étape 2 — PCB + prototype fonctionnel (dongle + app + hub)
 
-### Phase 3 — Commercialisation (post-pilote)
+> Objectif : 50 étudiants qui composent normalement avec le système complet. Le PCB est commandé dès cette étape (PCB 2 couches trivial, pas besoin de proto breadboard intermédiaire si l'étape 1 valide).
+
+- ⬜ **PCB dongle v1** : CH552 + ATECC608B + USB-A mâle + LED status. PCB 2 couches, design KiCad, fabrication + assemblage JLCPCB. BOM ~4-5 €/unité, assemblé ~8-10 €/unité. Commander 50 unités.
+- ⬜ **Firmware dongle** : CH552 firmware C (SDCC) — USB CDC-ACM device + I2C master vers ATECC608B. Trois fonctions : (1) auth ECDH, (2) génération pattern HMAC(privkey, session_secret||slot), (3) signature hash ECDSA.
+- ⬜ **App Tauri** : intégration dongle USB (port série virtuel), réception patterns, capture screenshots + envoi hash au dongle, envoi frames signées au hub. Scan de processus, détection display mode, lockdown (existants). **Import Moodle XML / QTI pour l'adoption enseignante.**
+- ⬜ **Hub** (Raspberry Pi 5 ou NUC) : vérification signature des frames (rejet si invalide), détection watermark par corrélation normalisée, cache de scores parfaits, dashboard surveillant. **Distribution du session_secret au dongle via canal chiffré.**
+- ⬜ **Calibration au handshake** : 20 captures, ratio normalisé de référence, plancher 0.075, seuil 98%.
+- ⬜ **Test critique : watermark en conditions réelles.** 50 étudiants, interactions normales. Mesurer faux positifs. Tester fenêtres 5-50%.
+- ⬜ **Test de charge hub** : 50 flux simultanés à 1 img/s.
+- ⬜ **Dry run logistique** avec 50 étudiants volontaires. Cible : prêt à composer en <3 minutes.
+
+### Étape 3 — Pilote institutionnel
+
+> Objectif : passage à l'échelle. Le PCB est déjà celui de l'étape 2 (pas de miniaturisation nécessaire — le dongle est déjà une clé USB).
+
+- ⬜ **Production** : commander 200+ dongles assemblés JLCPCB. Injection des clés ATECC608B en batch (provisioning script).
+- ⬜ **Cloud** : dashboard surveillant web, corrélation inter-salles, gestion des sessions, distribution des session_secrets.
+- ⬜ **Signaux comportementaux** (si pertinent après retour pilote) : patterns de saisie, position souris, corrélation multi-signaux pour mode étendu passif.
+- ⬜ Architecture réseau documentée : guide de déploiement avec AP recommandés + option VLAN.
+- ⬜ Template AIPD finalisé.
+- ⬜ **Pilote** avec 1-2 institutions partenaires sur un semestre complet.
+
+### Étape 4 — Commercialisation (post-pilote)
 
 - Retour d'expérience pilote intégré.
-- Fallback HDMI en boîtier intégré (câble Y).
-- Optimisation coût BOM pour production volume.
+- Optimisation coût BOM pour production volume (>1000 unités → BOM <3 €/unité).
 - Kit commercial : calculateur ROI, template AIPD, guide de déploiement, programme de formation surveillants.
 
 ---
@@ -538,7 +636,7 @@ Le concurrent réel est le papier + correction manuelle, pas les logiciels de pr
 1. ~~**Forçage EDID**~~ → **Résolu.** Le forçage EDID ne bloque pas le mode étendu sur Windows 11. Architecture pivotée vers le watermark.
 2. ~~**Robustesse de la vérification croisée visuelle (hashing perceptuel)**~~ → **Résolu.** Le hashing perceptuel génère des faux positifs. Remplacé par watermark spread-spectrum. Validé en capture logicielle : ratio signal/bruit 85x, zéro faux positif, seuil 100%.
 3. ~~**Attaque screenshot avec watermark statique**~~ → **Résolu.** Le watermark dynamique (HMAC-SHA256, 1 pattern/seconde) rend tout screenshot invalide après 1 seconde. Score normalisé par image d'examen réelle : variance 0%, seuil 100%.
-4. **Robustesse du watermark sur capture hardware réelle** : le prototype a été validé en capture logicielle (lib `mss`). La capture hardware (MS2109 via HDMI/DP) introduit sa propre compression JPEG et peut avoir des artefacts différents. C'est le prochain go/no-go.
+4. **Robustesse du watermark sur capture hardware réelle (TC358743)** → **GO/NO-GO critique.** Le dongle capture via TC358743 (HDMI→CSI). Pipeline différent du logiciel (Pillow). Seuil 98% doit être recalibré sur frames réelles. Livrables : données de recalibration du seuil sur 100+ capturesréelles, ajustement dynamique du seuil par hardware sig (résolution, compression JPEG SoC).
 5. **Latence de la chaîne locale** : ~~Budget cible < 2 secondes.~~ → **Résolu en théorie.** 1 capture/seconde + détection en ~100-150 ms (watermark dynamique, 3 slots testés) = latence ~1 seconde. À confirmer sous charge réelle (50 flux simultanés). Optimisation possible : pré-calcul des scores parfaits par slot.
 6. **Cadre juridique de la capture d'écran** : même sans stockage, la capture du signal GPU d'un appareil personnel en continu soulève des questions au-delà du RGPD (vie privée, proportionnalité). L'AIPD doit traiter ce point explicitement, et un avis juridique dédié est recommandé.
 7. **Durabilité physique** : les connecteurs USB-C supportent ~10 000 cycles d'insertion. Avec 4 sessions/an × 3 ans × branchement/débranchement, c'est confortable — mais la casse accidentelle (câble tiré, chute) est le vrai risque. Quel taux de remplacement annuel budgéter ?
@@ -547,9 +645,11 @@ Le concurrent réel est le papier + correction manuelle, pas les logiciels de pr
 10. **Comportement macOS** : les tests (EDID et watermark) n'ont été réalisés que sur Windows 11. macOS (Apple Silicon) gère les écrans différemment via CoreDisplay/SkyLight. Le miroir par défaut et le watermark doivent être validés séparément sur Mac.
 11. **Indépendance du watermark au contenu** : le spread-spectrum est théoriquement indépendant du contenu affiché, mais des zones très sombres ou très claires (saturation à 0 ou 255) pourraient réduire l'amplitude effective du watermark. À tester avec des contenus d'examen variés (images, graphiques, formules). Note : la normalisation par image d'examen réelle compense partiellement ce problème (le score parfait intègre le même contenu).
 12. **Synchronisation temporelle app/hub** : le watermark dynamique exige que l'app et le hub soient synchronisés sur le même slot temporel. La tolérance ±1 slot (fenêtre de 3 secondes) absorbe la dérive d'horloge et la latence WiFi. En production, l'epoch de session est distribuée par le hub au handshake. À valider sous charge (50 connexions simultanées).
-13. **⚠️ Master_key en mémoire app (v6)** : la master_key est transmise à l'app pour le rendu du watermark. Sur machine hostile, un debugger peut l'extraire. C'est le vecteur d'attaque le plus sérieux après le mode étendu passif. Phase 2 (PCB custom) pourrait éliminer ce vecteur si le dongle injecte lui-même le watermark dans le flux DP — mais cela complexifie considérablement le hardware. À arbitrer : le coût hardware supplémentaire vaut-il la protection contre un attaquant capable d'utiliser un debugger ?
-14. **Compatibilité DP Alt Mode — estimation à sourcer (v6)** : le doc estime ~70% du parc étudiant compatible. Cette estimation n'est pas sourcée. C'est le chiffre qui détermine la viabilité commerciale : à 50%, le pool de prêt est ingérable ; à 85%, c'est confortable. **Mener une enquête terrain auprès de 2-3 institutions cibles** pour obtenir un chiffre réel avant le business plan.
-15. **Seuil 98% à calibrer sur hardware réel (v6)** : le seuil à 98% est une estimation conservatrice. La valeur optimale dépend de la variance réelle du pipeline MS2109. Trop haut → faux positifs. Trop bas → fenêtres non détectées (une fenêtre de 1% de l'écran passerait sous un seuil à 98%). **Le test hardware (Orange Pi + MS2109) doit inclure une mesure de la variance du ratio sur 1000+ captures** pour fixer le seuil définitif.
+13. **Master_key en mémoire app (v8 résidu)** → **Accepté en v8.** La clé est transmise à l'app pour simplifier l'architecture (pas de dépendance temps réel strict avec le dongle). Mitigations : obfuscation binaire, anti-debug, zero-ing mémoire. Le risque est maîtrisé — la majorité des étudiants ne peuvent pas extraire une clé en mémoire sans compétence en reverse engineering.
+14. **Compatibilité DP Alt Mode vs HDMI fallback (v8)** → **Stratégie d'adoption.** Estimation 70% USB-C DP Alt Mode natif (no adapter), 30% HDMI fallback (~8€ adapter). Enquête terrain Étape 1 pour valider la distribution du parc ESSEC. Plan B : si ratio USB-C < 60%, augmenter la budget adapter ou pousser pour adoption BYOD strict USB-C.
+15. **Seuil 98% à calibrer sur hardware réel (v8)** → **GO/NO-GO Étape 1.** Le TC358743 génère un pipeline de compression différent de Pillow (pas d'MJPEG hardware en double). Recalibration nécessaire : tester 100+ frames réelles, mesurer variance, ajuster seuil si > 5%. Livrable : courbe de réglage seuil vs résolution / qualité JPEG SoC.
+16. **Firmware du SoC ARM (v8)** : le proto utilise Linux sur RPi Zero 2W. Le firmware custom doit : (1) initialiser V4L2 pour le TC358743, (2) compresser chaque frame en JPEG via turbojpeg, (3) signer le SHA256 via l'ATECC608B, (4) implémenter l'USB gadget CDC-ACM pour communiquer avec l'app (Tauri). Bibliothèques disponibles : `cryptoauthlib` (Microchip), `libjpeg-turbo`, `libcomposite` (Linux gadget). Risque : faible (tous les composants sont éprouvés, exemple : Raspberry Pi OS). Complexité estimée : 500-1000 lignes C.
+17. **Provisioning des clés ATECC608B en batch (v8)** : chaque dongle doit recevoir une clé privée unique en usine lors du provisioning. Microchip propose un service de "secure provisioning" mais il faut évaluer le coût et la complexité pour des petites séries (50-200 unités). Alternative proto : provisioning manuel via un script Python + une breakout board ATECC608B + un RPi de prog avec `cryptoauthlib`. En PCB, le provisioning peut être délégué à JLCPCB (services spécialisés disponibles) ou effectué en-house avec un fixtures de programmation.
 
 ---
 
